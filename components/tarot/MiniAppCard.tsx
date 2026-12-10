@@ -6,6 +6,7 @@ import CardBack from "./CardBack";
 import CardFront from "./CardFront";
 import type { Orientation } from "@/data/types";
 import type { TarotCardData } from "@/data/types";
+import type { ShuffleKeyframes } from "@/lib/shuffle-animation";
 
 interface CardPosition {
   x: number;
@@ -28,6 +29,11 @@ interface MiniAppCardProps {
   index?: number;
   size?: "sm" | "md" | "lg" | "fluid";
   position?: CardPosition;
+  /**
+   * Fixed transform keyframes for the shuffling beat. When present the card
+   * animates on the compositor instead of being re-rendered on every tick.
+   */
+  shuffle?: ShuffleKeyframes;
   style?: React.CSSProperties;
   className?: string;
   /**
@@ -64,6 +70,7 @@ export default function MiniAppCard({
   index = 0,
   size = "md",
   position,
+  shuffle,
   style,
   className = "",
   layout = "flow",
@@ -71,6 +78,8 @@ export default function MiniAppCard({
   const reducedMotion = useReducedMotion();
 
   const pos = position || { x: 0, y: 0, rotate: 0, scale: 1 };
+  // Reduced motion keeps the static deck position; no riffle keyframes.
+  const shuffleAnim = shuffle && !reducedMotion ? shuffle : null;
   const handleClick = onSelect || onClick;
 
   const positionClass = layout === "absolute" ? "absolute top-0 left-0" : "relative";
@@ -85,21 +94,32 @@ export default function MiniAppCard({
         zIndex: isSelected || isRevealed ? 100 : index,
         pointerEvents: isClickable ? "auto" : "none",
         touchAction: "manipulation",
+        // Share a 3D context with the flip face below and keep the shuffle on
+        // the compositor. Without this the rotateY flip is flattened by this
+        // wrapper and the cards can clip against each other mid-riffle.
+        transformStyle: "preserve-3d",
+        willChange: shuffleAnim ? "transform" : undefined,
       }}
       onClick={isClickable ? handleClick : undefined}
       whileTap={isClickable ? { scale: 0.95 } : {}}
       animate={{
-        x: pos.x,
-        y: pos.y,
-        rotate: pos.rotate,
-        scale: isSelected ? 1.15 : pos.scale,
+        x: shuffleAnim ? shuffleAnim.x : pos.x,
+        y: shuffleAnim ? shuffleAnim.y : pos.y,
+        rotate: shuffleAnim ? shuffleAnim.rotate : pos.rotate,
+        scale: isSelected ? 1.15 : (shuffleAnim ? shuffleAnim.scale : pos.scale),
         opacity: isDimmed ? 0.15 : (pos.opacity ?? 1),
         filter: isDimmed ? "blur(3px) brightness(0.4)" : (pos.filter ?? "none"),
       }}
       transition={
-        reducedMotion
-          ? { duration: 0.3 }
-          : { type: "spring", stiffness: 80, damping: 20 }
+        shuffleAnim
+          ? {
+              duration: shuffleAnim.duration / 1000,
+              delay: shuffleAnim.delay / 1000,
+              ease: "easeInOut",
+            }
+          : reducedMotion
+            ? { duration: 0.3 }
+            : { type: "spring", stiffness: 80, damping: 20 }
       }
       role="button"
       tabIndex={isClickable ? 0 : -1}

@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useEffect, useCallback, useMemo, useRef } from "react";
+import { useState, useEffect, useLayoutEffect, useCallback, useMemo, useRef } from "react";
 import { motion, AnimatePresence } from "framer-motion";
 import { useRouter } from "next/navigation";
 import { useReducedMotion, useSoundEnabled } from "@/hooks/useShared";
@@ -13,6 +13,7 @@ import {
 } from "@/utils/tarotUtils";
 import { saveReadingToStorage } from "@/services/readingService";
 import MiniAppCard from "@/components/tarot/MiniAppCard";
+import { buildShuffleKeyframes, type ShuffleKeyframes } from "@/lib/shuffle-animation";
 import type { Orientation, TarotCategory, SpreadCard } from "@/data/types";
 import {
   TAROT_CATEGORIES,
@@ -22,6 +23,9 @@ import {
   getCategoryCardReading,
   composeOverallReading,
 } from "@/utils/tarotReading";
+
+/** useLayoutEffect warns during SSR; use it in the browser only. */
+const useIsomorphicLayoutEffect = typeof window !== "undefined" ? useLayoutEffect : useEffect;
 
 /**
  * How many candidate cards are fanned out to choose from.
@@ -61,7 +65,8 @@ type CardSize = "sm" | "md" | "lg";
 const DECK_SIZE: CardSize = "md";
 
 const SHUFFLE_TRAVEL = 88;
-const SHUFFLE_SPEED = 0.085;
+/** Stagger between adjacent cards starting their riffle, in ms. */
+const SHUFFLE_STAGGER = 55;
 const SHUFFLE_X_JITTER = 7;
 const SHUFFLE_ROT_JITTER = 5;
 
@@ -86,8 +91,13 @@ const STATUS_GAP = 14;
 const STATUS_MIN_HEIGHT = 40;
 /** Keep-clear strip at the arena edges. */
 const STATUS_EDGE = 10;
-/** Upper bound on settle sampling (~0.8s at 60fps) before giving up. */
-const SETTLE_MAX_FRAMES = 48;
+/**
+ * Upper bound on settle sampling before giving up. The deck springs from a
+ * single centred stack to the fan after the shuffle, a longer trip than the
+ * old per-tick jitter produced; 48 frames (~0.8s) stopped sampling while the
+ * cards were still travelling, leaving the status block parked too high.
+ */
+const SETTLE_MAX_FRAMES = 150;
 /**
  * How long the measured offset must hold steady before sampling stops. Must
  * exceed the spring's initial crawl, where per-frame movement is well under a
@@ -132,13 +142,11 @@ export default function MiniAppDrawing({ initialCategory, embedded = false }: Pr
   const sound = useSound(soundEnabled);
   const router = useRouter();
 
-  const shuffleTickRef = useRef(0);
   const containerRef = useRef<HTMLDivElement>(null);
   const slotRowRef = useRef<HTMLDivElement>(null);
   const slotRefs = useRef<(HTMLDivElement | null)[]>([]);
   const deckLayerRef = useRef<HTMLDivElement>(null);
   const statusRef = useRef<HTMLDivElement>(null);
-  const intervalRef = useRef<number | null>(null);
   const timerRef = useRef<number | null>(null);
 
   const [phase, setPhase] = useState<Phase>(initialCategory ? "intro" : "category");
@@ -147,6 +155,8 @@ export default function MiniAppDrawing({ initialCategory, embedded = false }: Pr
   const [drawn, setDrawn] = useState<SpreadCard[]>([]);
   const [visibleCardIds, setVisibleCardIds] = useState<string[]>([]);
   const [positions, setPositions] = useState<Record<string, CardPosition>>({});
+  /** Fixed per-card shuffle keyframes, computed once per beat (not per frame). */
+  const [shuffleFrames, setShuffleFrames] = useState<Record<string, ShuffleKeyframes>>({});
   const [selectedCardId, setSelectedCardId] = useState<string | null>(null);
   const [selectedOrientation, setSelectedOrientation] = useState<Orientation>("upright");
   const [lastSpreadIds, setLastSpreadIds] = useState<string[]>([]);
@@ -201,32 +211,6 @@ export default function MiniAppDrawing({ initialCategory, embedded = false }: Pr
           DECK_SIZE
         );
         result[id] = { x, y, rotate: t * DOME_ROTATE, scale: 1, opacity: 1, filter: "none" };
-      });
-      return result;
-    },
-    [getContainerSize]
-  );
-
-  const computeShufflePositions = useCallback(
-    (ids: string[], tick: number): Record<string, CardPosition> => {
-      const { width, height } = getContainerSize();
-      const cx = width / 2;
-      const cy = height / 2;
-      const count = ids.length || 1;
-      const result: Record<string, CardPosition> = {};
-      ids.forEach((id, i) => {
-        const phase = (tick * SHUFFLE_SPEED + i / count) % 1;
-        const eased = phase * phase * (3 - 2 * phase);
-        const y = cy - SHUFFLE_TRAVEL / 2 + eased * SHUFFLE_TRAVEL;
-        const { x, y: top } = centerOf(cx + (Math.random() * 2 - 1) * SHUFFLE_X_JITTER, y, DECK_SIZE);
-        result[id] = {
-          x,
-          y: top,
-          rotate: (Math.random() * 2 - 1) * SHUFFLE_ROT_JITTER + (phase - 0.5) * 3,
-          scale: 1 - phase * 0.05,
-          opacity: 1,
-          filter: "none",
-        };
       });
       return result;
     },
@@ -342,35 +326,74 @@ export default function MiniAppDrawing({ initialCategory, embedded = false }: Pr
     [lastSpreadIds]
   );
 
-  const runShuffleBeat = useCallback(
-    (ids: string[], duration: number) => {
-      shuffleTickRef.current = 0;
-      setPositions(computeShufflePositions(ids, 0));
-      intervalRef.current = window.setInterval(() => {
-        shuffleTickRef.current += 1;
-        setPositions(computeShufflePositions(ids, shuffleTickRef.current));
-      }, reducedMotion ? 80 : 110);
-      timerRef.current = window.setTimeout(() => {
-        if (intervalRef.current) clearInterval(intervalRef.current);
-        setPositions(computePositions(ids));
-        setPhase("selecting");
-      }, duration);
-    },
-    [computePositions, computeShufflePositions, reducedMotion]
-  );
+  /**
+   * One shuffle beat. Geometry is measured here, after the arena has mounted,
+   * instead of on a repeating timer. The card motion itself is framer-motion
+   * transform keyframes (see MiniAppCard), so the beat costs one state update
+   * at the start and one at the end: no React render per tick and no forced
+   * layout read inside an animation frame.
+   */
+  useIsomorphicLayoutEffect(() => {
+    if (phase !== "shuffling" || visibleCardIds.length === 0) return;
+
+    const { width, height } = getContainerSize();
+    const cx = width / 2 - CARD_DIMENSIONS[DECK_SIZE].w / 2;
+    const cy = height / 2 - CARD_DIMENSIONS[DECK_SIZE].h / 2;
+    const beatMs = reducedMotion ? 1200 : 2200;
+
+    const base: Record<string, CardPosition> = {};
+    const frames: Record<string, ShuffleKeyframes> = {};
+    visibleCardIds.forEach((id, i) => {
+      base[id] = { x: cx, y: cy, rotate: 0, scale: 1, opacity: 1, filter: "none" };
+      frames[id] = buildShuffleKeyframes({
+        centerX: cx,
+        centerY: cy,
+        travel: SHUFFLE_TRAVEL,
+        xJitter: SHUFFLE_X_JITTER,
+        rotateJitter: SHUFFLE_ROT_JITTER,
+        duration: beatMs,
+        stagger: reducedMotion ? 0 : SHUFFLE_STAGGER,
+        cardCount: visibleCardIds.length,
+        index: i,
+      });
+    });
+
+    setPositions(base);
+    setShuffleFrames(frames);
+
+    const ids = visibleCardIds;
+    timerRef.current = window.setTimeout(() => {
+      timerRef.current = null;
+      setShuffleFrames({});
+      setPositions(computePositions(ids));
+      setPhase("selecting");
+    }, beatMs);
+
+    return () => {
+      if (timerRef.current !== null) {
+        window.clearTimeout(timerRef.current);
+        timerRef.current = null;
+      }
+    };
+  }, [phase, visibleCardIds, getContainerSize, computePositions, reducedMotion]);
 
   /** Full shuffling beat for the start of a new card draw. */
   const startStep = useCallback(
     (stepIndex: number, currentDrawn: SpreadCard[]) => {
+      // A rapid re-trigger must not leave an old beat timer alive: it would
+      // fan out stale card ids and flip the phase out from under the new beat.
+      if (timerRef.current !== null) {
+        window.clearTimeout(timerRef.current);
+        timerRef.current = null;
+      }
       setStep(stepIndex);
       setSelectedCardId(null);
-      const visible = pickVisibleIds(currentDrawn);
-      setVisibleCardIds(visible);
+      setVisibleCardIds(pickVisibleIds(currentDrawn));
+      setShuffleFrames({});
       setPhase("shuffling");
       sound?.shuffle();
-      runShuffleBeat(visible, reducedMotion ? 1200 : 2200);
     },
-    [pickVisibleIds, runShuffleBeat, sound, reducedMotion]
+    [pickVisibleIds, sound]
   );
 
   const beginReading = useCallback(() => {
@@ -406,7 +429,9 @@ export default function MiniAppDrawing({ initialCategory, embedded = false }: Pr
         return next;
       });
 
-      // After the flip, fly the card into its spread slot.
+      // After the flip, fly the card into its spread slot. Guard the shared
+      // timer so a stale beat timeout can never own this reveal.
+      if (timerRef.current !== null) window.clearTimeout(timerRef.current);
       timerRef.current = window.setTimeout(() => {
         setPhase("placing");
         const arena = containerRef.current?.getBoundingClientRect();
@@ -476,11 +501,19 @@ export default function MiniAppDrawing({ initialCategory, embedded = false }: Pr
   }, [beginReading]);
 
   const changeCategory = useCallback(() => {
+    // Back navigation is reachable mid-shuffle. Without clearing the shared
+    // timer the old beat would still fire and force the app into "selecting"
+    // after the category screen has taken over.
+    if (timerRef.current !== null) {
+      window.clearTimeout(timerRef.current);
+      timerRef.current = null;
+    }
     setCategory(null);
     setDrawn([]);
     setStep(0);
     setSaved(false);
     setVisibleCardIds([]);
+    setShuffleFrames({});
     setPositions({});
     setSelectedCardId(null);
     setPhase("category");
@@ -489,8 +522,7 @@ export default function MiniAppDrawing({ initialCategory, embedded = false }: Pr
   // Clear timers on unmount.
   useEffect(() => {
     return () => {
-      if (intervalRef.current) clearInterval(intervalRef.current);
-      if (timerRef.current) clearTimeout(timerRef.current);
+      if (timerRef.current !== null) window.clearTimeout(timerRef.current);
     };
   }, []);
 
@@ -683,6 +715,10 @@ export default function MiniAppDrawing({ initialCategory, embedded = false }: Pr
             className="absolute inset-0"
             style={{
               background: "radial-gradient(ellipse at center, rgba(26,10,62,0.3) 0%, rgba(6,6,15,0.95) 100%)",
+              // Gives the rotateY reveal real depth. Without an ancestor
+              // perspective the flip is flat and cards appear to clip through
+              // one another while the deck is in motion.
+              perspective: 1000,
             }}
           >
             <AnimatePresence>
@@ -702,6 +738,7 @@ export default function MiniAppDrawing({ initialCategory, embedded = false }: Pr
                         : "upright"
                     }
                     position={pos}
+                    shuffle={shuffleFrames[cardId]}
                     layout="absolute"
                     isRevealed={phase === "revealing" || isRevealed ? cardId === selectedCardId : false}
                     isClickable={isClickable}

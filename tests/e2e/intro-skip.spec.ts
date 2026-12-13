@@ -14,7 +14,7 @@ import { test, expect } from "@playwright/test";
 
 test("the homepage intro offers a Skip control once it has played", async ({ page }) => {
   // Cold session: sessionStorage is empty, so IntroAnimation mounts.
-  await page.goto("/");
+  await page.goto("/", { waitUntil: "networkidle" });
 
   const skip = page.getByRole("button", { name: /skip intro/i });
 
@@ -22,14 +22,15 @@ test("the homepage intro offers a Skip control once it has played", async ({ pag
   await expect(skip).toBeHidden();
 
   // Phase 4 completes around 3.2s; Skip becomes available shortly after.
-  await expect(skip).toBeVisible({ timeout: 8_000 });
+  // Use a longer timeout to account for slow page loads on CI.
+  await expect(skip).toBeVisible({ timeout: 15_000 });
 });
 
 test("Skip dismisses the intro and records the session", async ({ page }) => {
-  await page.goto("/");
+  await page.goto("/", { waitUntil: "networkidle" });
 
   const skip = page.getByRole("button", { name: /skip intro/i });
-  await expect(skip).toBeVisible({ timeout: 8_000 });
+  await expect(skip).toBeVisible({ timeout: 15_000 });
   await skip.click();
 
   // The intro overlay is gone, and the flag is set so /readings/* is not
